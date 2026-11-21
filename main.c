@@ -19,13 +19,115 @@
 #include <math.h>
 #include <stdbool.h>
 
-#ifndef MENU_H
-#define MENU_H
 
-void DrawMenu(void);
+//==================================================================================
+// TETWIST MENU - PART 1 (defines, types, globals, prototypes)
+//==================================================================================
+//----------------------------------------------------------------------------------
+// Defines
+//----------------------------------------------------------------------------------
+#define MENU_SCREEN_WIDTH   1920
+#define MENU_SCREEN_HEIGHT  1080
+
+#define MENU_BUTTON_COUNT   5
+#define MENU_BUTTON_WIDTH   560
+#define MENU_BUTTON_HEIGHT  72
+#define MENU_BUTTON_GAP     22
+
+#define BG_BLOCK_COUNT      28
+#define MAX_HIGH_SCORES     5
+#define HIGH_SCORE_FILE     "highscores.txt"
+
+//----------------------------------------------------------------------------------
+// Types
+//----------------------------------------------------------------------------------
+typedef enum MenuScreen {
+    MENU_MAIN = 0,
+    MENU_INSTRUCTIONS,
+    MENU_HIGHSCORE,
+    MENU_DEVELOPERS
+} MenuScreen;
+
+typedef struct FallingBlock {
+    float x;
+    float y;
+    float speed;
+    int size;
+    Color color;
+} FallingBlock;
+
+//----------------------------------------------------------------------------------
+// Globals (the main game can read these flags after UpdateMenu())
+//----------------------------------------------------------------------------------
+bool menuStartGame = false;     // true when the player chose START GAME
+bool menuExitGame  = false;     // true when the player chose EXIT GAME
+
+static MenuScreen currentMenuScreen = MENU_MAIN;
+static int selectedButton = 0;
+
+static FallingBlock bgBlocks[BG_BLOCK_COUNT];
+static int highScores[MAX_HIGH_SCORES] = { 0 };
+
+static const char *buttonLabels[MENU_BUTTON_COUNT] = {
+    "1. START GAME",
+    "2. INSTRUCTIONS",
+    "3. HIGH SCORE",
+    "4. DEVELOPERS",
+    "5. EXIT GAME"
+};
+
+// Tetris-style palette (matches the proposal slides)
+static const Color PALETTE[7] = {
+    { 255,  80,  80, 255 },   // red
+    { 255, 160,  30, 255 },   // orange
+    { 245, 215,  10, 255 },   // yellow
+    {  60, 220,  95, 255 },   // green
+    {   0, 230, 230, 255 },   // cyan
+    {  80, 125, 255, 255 },   // blue
+    { 170,  75, 255, 255 }    // purple
+};
+
+static const Color MENU_BG      = {  10,  10,  25, 255 };
+static const Color PANEL_BG     = {  24,  24,  58, 255 };
+static const Color BUTTON_BG    = {  42,  42,  92, 255 };
+static const Color TEXT_SOFT    = { 170, 170, 210, 255 };
+
+//----------------------------------------------------------------------------------
+// Function declarations
+//----------------------------------------------------------------------------------
+void InitMenu(void);
 void UpdateMenu(void);
+void DrawMenu(void);
 
-#endif
+static void ResetBlock(FallingBlock *b, bool randomY);
+static void UpdateBackground(void);
+static void DrawBackground(void);
+static void DrawTitle(int y);
+static Rectangle GetButtonRect(int index);
+static void ActivateButton(int index);
+static void DrawCenteredText(const char *text, int y, int fontSize, Color color);
+static void DrawPanel(const char *title, Color titleColor);
+static int  DrawWrappedText(const char *text, int x, int y, int maxWidth, int fontSize, Color color);
+
+static void UpdateMainMenu(void);
+static void DrawMainMenu(void);
+static void DrawInstructions(void);
+static void DrawHighScores(void);
+static void DrawDevelopers(void);
+
+// High score helpers. Call SaveHighScore(score) from the game when it ends.
+void LoadHighScores(void);
+int  SaveHighScore(int newScore);   // returns the rank (0-4) or -1 if not in the top 5
+//----------------------------------------------------------------------------------
+// TETWIST: game state + score (added for the menu)
+//----------------------------------------------------------------------------------
+typedef enum GameState { STATE_MENU = 0, STATE_PLAYING } GameState;
+
+static GameState gameState = STATE_MENU;
+static int score = 0;               // 100 points per cleared line
+static bool scoreSaved = false;     // makes sure each run is saved only once
+static int lastScoreRank = -1;      // 0 = new #1 high score, 1-4 = top 5, -1 = not ranked
+//==================== END OF MENU PART 1 ====================
 
 #if defined(PLATFORM_WEB)
     #include <emscripten/emscripten.h>
@@ -44,7 +146,7 @@ void UpdateMenu(void);
 #define FAST_FALL_AWAIT_COUNTER 30
 
 #define FADING_TIME             33
-
+#define HISTORY_SIZE            5
 //----------------------------------------------------------------------------------
 // Types and Structures Definition
 //----------------------------------------------------------------------------------
@@ -61,6 +163,14 @@ typedef enum ModifierID {
     MOD_FOG_OF_WAR
 } ModifierID;
 
+typedef struct ModifierHistory
+{
+    ModifierID id;
+    bool isBuff;
+} ModifierHistory;
+
+static ModifierHistory modifierHistory[HISTORY_SIZE];
+static int historyCount = 0;
 typedef struct MeterSystem {
     float buffPoints;
     float dreadPoints;
@@ -126,6 +236,8 @@ static bool hasHeldPiece = false;
 
 // Prevents the player from holding multiple times during one turn.
 static bool canHoldPiece = true;
+
+static const char *GetModifierHistoryName(ModifierID id);
 //------------------------------------------------------------------------------------
 // Module Functions Declaration (local)
 //------------------------------------------------------------------------------------
@@ -158,6 +270,8 @@ static void ApplyLandingModifier(int centerX, int centerY);
 static const char *GetModifierName(ModifierID id);
 // Allows the player to store or swap the currently falling piece.
 static void HoldCurrentPiece(void);
+// Draws the shadow (ghost) showing where the falling piece will land.
+static void DrawGhostPiece(void);
 //------------------------------------------------------------------------------------
 // Program main entry point
 //------------------------------------------------------------------------------------
@@ -165,8 +279,11 @@ int main(void)
 {
     // Initialization (Note windowTitle is unused on Android)
     //---------------------------------------------------------
-    InitWindow(screenWidth, screenHeight, "classic game: tetris");
+    InitWindow(screenWidth, screenHeight, "TETWIST");
 
+    SetExitKey(KEY_NULL);   // TETWIST: ESC goes back to the menu instead of closing the window
+
+    InitMenu();             // TETWIST: load menu + high scores
     InitGame();
 
 #if defined(PLATFORM_WEB)
@@ -176,7 +293,7 @@ int main(void)
     //--------------------------------------------------------------------------------------
 
     // Main game loop
-    while (!WindowShouldClose())    // Detect window close button or ESC key
+    while (!WindowShouldClose() && !menuExitGame)    // Window close button or EXIT GAME option
     {
         // Update and Draw
         //----------------------------------------------------------------------------------
@@ -186,6 +303,8 @@ int main(void)
 #endif
     // De-Initialization
     //--------------------------------------------------------------------------------------
+    if (gameState == STATE_PLAYING && !scoreSaved && score > 0) SaveHighScore(score);   // TETWIST
+
     UnloadGame();         // Unload loaded data (textures, sounds, models...)
 
     CloseWindow();        // Close window and OpenGL context
@@ -204,6 +323,9 @@ void InitGame(void)
     // Initialize game statistics
     level = 1;
     lines = 0;
+    score = 0;              // TETWIST: reset score
+    scoreSaved = false;     // TETWIST: allow saving the new run
+    lastScoreRank = -1;
 
     fadingColor = GRAY;
 
@@ -261,7 +383,34 @@ for (int x = 0; x < 4; x++)
         }
     }
 }
+static void RecordModifierHistory(ModifierID id, bool isBuff)
+{
+    for (int i = HISTORY_SIZE - 1; i > 0; i--)
+    {
+        modifierHistory[i] = modifierHistory[i - 1];
+    }
 
+    modifierHistory[0].id = id;
+    modifierHistory[0].isBuff = isBuff;
+
+    if (historyCount < HISTORY_SIZE)
+    {
+        historyCount++;
+    }
+}
+static const char *GetModifierHistoryName(ModifierID id)
+{
+    switch (id)
+    {
+        case MOD_LINE_BLASTER: return "Line Blaster";
+        case MOD_FILLUPPER: return "Fill Upper";
+        case MOD_SLOW_MO: return "Slow-Mo";
+        case MOD_SPEED_SPIKE: return "Speed Spike";
+        case MOD_CONTROL_FLIP: return "Control Flip";
+        case MOD_FOG_OF_WAR: return "Fog of War";
+        default: return "Unknown";
+    }
+}
 // Update game (one frame)
 void UpdateGame(void)
 {
@@ -380,6 +529,10 @@ void UpdateGame(void)
                     lineToDelete = false;
 
                     lines += deletedLines;
+                    {   // TETWIST: line score (1/2/3/4 lines) multiplied by the current level
+                        static const int lineScore[5] = { 0, 100, 300, 500, 800 };
+                        score += lineScore[deletedLines > 4 ? 4 : deletedLines] * level;
+                    }
                     if (deletedLines > 0)
                     {
                         UpdateMeters(&gameMeters, deletedLines);
@@ -457,6 +610,9 @@ void DrawGame(void)
                 offset.y += SQUARE_SIZE;
             }
 
+            // TETWIST: shadow showing where the piece will land
+            DrawGhostPiece();
+
             // Draw modifier meters and current modifier status.
             DrawText("BUFF", 1250, 620, 24, DARKGREEN);
             DrawRectangle(1250, 650, 240, 22, LIGHTGRAY);
@@ -478,7 +634,26 @@ void DrawGame(void)
                 else
                     DrawText("ACTIVATES ON LANDING", 1250, 800, 18, DARKBLUE);
             }
+                // Draw recent buffs and debuffs history.
+DrawText("RECENT MODIFIERS", 1250, 850, 22, DARKGRAY);
 
+for (int i = 0; i < historyCount; i++)
+{
+    const char *type = modifierHistory[i].isBuff ? "BUFF" : "DEBUFF";
+
+    Color textColor = modifierHistory[i].isBuff ? DARKGREEN : MAROON;
+
+    DrawText(
+        TextFormat("%d. %s - %s",
+                   i + 1,
+                   GetModifierHistoryName(modifierHistory[i].id),
+                   type),
+        1250,
+        880 + (i * 25),
+        18,
+        textColor
+    );
+}
             // Draw incoming piece (hardcoded)
             offset.x = 1250;
             offset.y = 200;
@@ -543,11 +718,13 @@ if (gameMeters.activeModifierID == MOD_FOG_OF_WAR)
     }
 }
 
-            DrawText("NEXT PIECE", offset.x, offset.y - 120, 30, DARKGRAY);
+            DrawText("NEXT PIECE", 1250, 160, 30, DARKGRAY);   // above the preview box so it does not overlap
 
             DrawText(TextFormat("LINES: %04i", lines), offset.x, offset.y + 40, 30, DARKGRAY);
 
             DrawText(TextFormat("LEVEL: %02i", level), offset.x, offset.y + 90, 30, DARKGRAY);
+
+            DrawText(TextFormat("SCORE: %06i", score), offset.x, offset.y + 140, 30, DARKGRAY);   // TETWIST
 
            if (pause)
 {
@@ -577,12 +754,28 @@ if (!hasHeldPiece)
     DrawText("EMPTY", 345, 315, 20, GRAY);
 
 DrawText("PRESS C TO HOLD", 300, 430, 20, DARKGRAY);
+DrawText("PRESS ESC FOR MENU", 300, 460, 20, DARKGRAY);
 }
 else
 {
+    int cx = GetScreenWidth()/2;
+    int cy = GetScreenHeight()/2;
+
+    DrawText("GAME OVER", cx - MeasureText("GAME OVER", 70)/2, cy - 200, 70, MAROON);
+
+    const char *finalScore = TextFormat("SCORE: %06i", score);
+    DrawText(finalScore, cx - MeasureText(finalScore, 40)/2, cy - 110, 40, DARKGRAY);
+
+    if (lastScoreRank == 0)
+        DrawText("NEW HIGH SCORE!", cx - MeasureText("NEW HIGH SCORE!", 34)/2, cy - 55, 34, ORANGE);
+    else if (lastScoreRank > 0)
+        DrawText("TOP 5 SCORE!", cx - MeasureText("TOP 5 SCORE!", 34)/2, cy - 55, 34, DARKGREEN);
+
     DrawText("PRESS [ENTER] TO PLAY AGAIN",
-        GetScreenWidth()/2 - MeasureText("PRESS [ENTER] TO PLAY AGAIN", 20)/2,
-        GetScreenHeight()/2 - 50, 20, GRAY);
+        cx - MeasureText("PRESS [ENTER] TO PLAY AGAIN", 24)/2, cy + 10, 24, GRAY);
+
+    DrawText("PRESS [ESC] OR [M] TO RETURN TO THE MENU",
+        cx - MeasureText("PRESS [ESC] OR [M] TO RETURN TO THE MENU", 24)/2, cy + 50, 24, GRAY);
 }
 
 EndDrawing();
@@ -597,13 +790,106 @@ EndDrawing();
 // Update and Draw (one frame)
             void UpdateDrawFrame(void)
 {
-            UpdateGame();
-            DrawGame();
+    // TETWIST: decide between the menu and the game
+    if (gameState == STATE_MENU)
+    {
+        UpdateMenu();
+        DrawMenu();
+
+        if (menuStartGame)              // player chose START GAME
+        {
+            menuStartGame = false;
+            InitGame();
+            gameOver = false;
+            gameState = STATE_PLAYING;
+        }
+    }
+    else
+    {
+        // ESC (or M on the game over screen) = save the score and go back to the menu
+        if (IsKeyPressed(KEY_ESCAPE) || (gameOver && IsKeyPressed(KEY_M)))
+        {
+            if (!scoreSaved && score > 0) { SaveHighScore(score); scoreSaved = true; }
+            InitMenu();
+            gameState = STATE_MENU;
+
+            // Finish this frame by drawing the menu. EndDrawing() refreshes the keyboard
+            // state, so the same ESC press is NOT seen again by the menu (this was the
+            // bug that closed the whole game).
+            DrawMenu();
+            return;
+        }
+
+        UpdateGame();
+
+        // Save the score once when the game ends
+        if (gameOver && !scoreSaved)
+        {
+            if (score > 0) SaveHighScore(score);
+            scoreSaved = true;
+        }
+
+        DrawGame();
+    }
 }
 
 //--------------------------------------------------------------------------------------
 // Additional module functions
 //--------------------------------------------------------------------------------------
+static void DrawGhostPiece(void)
+{
+    int boardX = (screenWidth - GRID_HORIZONTAL_SIZE*SQUARE_SIZE)/2;
+    int boardY = (screenHeight - GRID_VERTICAL_SIZE*SQUARE_SIZE)/2;
+
+    int drop = 0;
+    bool found = false;
+
+    // Find how many rows the whole piece can fall before touching something.
+    for (;;)
+    {
+        bool canFall = true;
+
+        for (int j = 0; j < GRID_VERTICAL_SIZE - 1; j++)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    int ny = j + drop + 1;
+                    found = true;
+
+                    if (ny >= GRID_VERTICAL_SIZE || grid[i][ny] == FULL ||
+                        grid[i][ny] == BLOCK || grid[i][ny] == FADING) canFall = false;
+                }
+            }
+        }
+
+        if (!found || !canFall) break;
+        drop++;
+    }
+
+    if (!found || drop == 0) return;
+
+    // Draw the shadow in the landing position.
+    for (int j = 0; j < GRID_VERTICAL_SIZE - 1; j++)
+    {
+        for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+        {
+            if (grid[i][j] == MOVING)
+            {
+                int ny = j + drop;
+                if (grid[i][ny] == MOVING) continue;    // don't draw over the piece itself
+
+                int px = boardX + i*SQUARE_SIZE;
+                int py = boardY + ny*SQUARE_SIZE;
+
+                DrawRectangle(px, py, SQUARE_SIZE, SQUARE_SIZE, Fade(DARKGRAY, 0.25f));
+                DrawRectangleLines(px, py, SQUARE_SIZE, SQUARE_SIZE, Fade(DARKGRAY, 0.75f));
+            }
+        }
+    }
+}
+
 static bool Createpiece()
 {
     piecePositionX = (int)((GRID_HORIZONTAL_SIZE - 4)/2);
@@ -690,15 +976,7 @@ static void HoldCurrentPiece(void)
             if (grid[x][y] == MOVING)
                 grid[x][y] = EMPTY;
         }
-        // Count the cleared row and update the level.
-lines++;
 
-level = 1 + (lines / 10);
-
-baseGravitySpeed = 30 - ((level - 1) * 2);
-
-if (baseGravitySpeed < 5)
-    baseGravitySpeed = 5;
     }
 
     if (!hasHeldPiece)
@@ -779,7 +1057,10 @@ static void ResolveFallingMovement(bool *detection, bool *pieceActive)
 
         // The landing modifier is applied only after the active piece locks.
         if (blockCount > 0)
+        {
+            score += 10;    // TETWIST: points for every piece placed
             ApplyLandingModifier(totalX / blockCount, totalY / blockCount);
+        }
     }
     else    // We move down the piece
     {
@@ -1176,16 +1457,22 @@ static void ActivateRandomBuff(void)
     {
         gameMeters.activeModifierID = MOD_LINE_BLASTER;
         gameMeters.modifierTimer = 0.0f;
+
+        RecordModifierHistory(MOD_LINE_BLASTER, true);
     }
     else if (choice == 1)
     {
         gameMeters.activeModifierID = MOD_FILLUPPER;
         gameMeters.modifierTimer = 0.0f;
+
+        RecordModifierHistory(MOD_FILLUPPER, true);
     }
     else
     {
         gameMeters.activeModifierID = MOD_SLOW_MO;
         gameMeters.modifierTimer = 12.0f;
+
+        RecordModifierHistory(MOD_SLOW_MO, true);
     }
 }
 static void ActivateRandomDebuff(void)
@@ -1196,16 +1483,22 @@ static void ActivateRandomDebuff(void)
     {
         gameMeters.activeModifierID = MOD_SPEED_SPIKE;
         gameMeters.modifierTimer = 10.0f;
+
+        RecordModifierHistory(MOD_SPEED_SPIKE, false);
     }
     else if (choice == 1)
     {
         gameMeters.activeModifierID = MOD_CONTROL_FLIP;
         gameMeters.modifierTimer = 10.0f;
+
+        RecordModifierHistory(MOD_CONTROL_FLIP, false);
     }
     else
     {
         gameMeters.activeModifierID = MOD_FOG_OF_WAR;
         gameMeters.modifierTimer = 12.0f;
+
+        RecordModifierHistory(MOD_FOG_OF_WAR, false);
     }
 }
 
@@ -1395,3 +1688,422 @@ static void ApplyTimedModifiers(void)
     }
 }
 
+//==================================================================================
+// TETWIST MENU - PART 2 (menu functions)
+//==================================================================================
+//----------------------------------------------------------------------------------
+// Public menu functions
+//----------------------------------------------------------------------------------
+void InitMenu(void)
+{
+    menuStartGame = false;
+    menuExitGame = false;
+    currentMenuScreen = MENU_MAIN;
+    selectedButton = 0;
+
+    for (int i = 0; i < BG_BLOCK_COUNT; i++) ResetBlock(&bgBlocks[i], true);
+
+    LoadHighScores();
+}
+
+void UpdateMenu(void)
+{
+    UpdateBackground();
+
+    if (currentMenuScreen == MENU_MAIN)
+    {
+        UpdateMainMenu();
+    }
+    else
+    {
+        // Instructions, High Score and Developers all go back the same way.
+        if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_ENTER))
+            currentMenuScreen = MENU_MAIN;
+    }
+}
+
+void DrawMenu(void)
+{
+    BeginDrawing();
+
+        ClearBackground(MENU_BG);
+        DrawBackground();
+
+        switch (currentMenuScreen)
+        {
+            case MENU_MAIN:         DrawMainMenu();     break;
+            case MENU_INSTRUCTIONS: DrawInstructions(); break;
+            case MENU_HIGHSCORE:    DrawHighScores();   break;
+            case MENU_DEVELOPERS:   DrawDevelopers();   break;
+        }
+
+    EndDrawing();
+}
+
+//----------------------------------------------------------------------------------
+// High score file handling
+//----------------------------------------------------------------------------------
+void LoadHighScores(void)
+{
+    for (int i = 0; i < MAX_HIGH_SCORES; i++) highScores[i] = 0;
+
+    FILE *file = fopen(HIGH_SCORE_FILE, "r");
+    if (file == NULL) return;   // no file yet = no scores yet
+
+    for (int i = 0; i < MAX_HIGH_SCORES; i++)
+    {
+        if (fscanf(file, "%d", &highScores[i]) != 1) break;
+    }
+
+    fclose(file);
+}
+
+int SaveHighScore(int newScore)
+{
+    int rank = -1;
+
+    LoadHighScores();   // always start from what is really in the file
+
+    // Insert the new score in sorted (descending) position.
+    for (int i = 0; i < MAX_HIGH_SCORES; i++)
+    {
+        if (newScore > highScores[i])
+        {
+            for (int j = MAX_HIGH_SCORES - 1; j > i; j--) highScores[j] = highScores[j - 1];
+            highScores[i] = newScore;
+            rank = i;
+            break;
+        }
+    }
+
+    lastScoreRank = rank;
+
+    FILE *file = fopen(HIGH_SCORE_FILE, "w");
+    if (file == NULL) return rank;
+
+    for (int i = 0; i < MAX_HIGH_SCORES; i++) fprintf(file, "%d\n", highScores[i]);
+
+    fclose(file);
+    return rank;
+}
+
+//----------------------------------------------------------------------------------
+// Background animation (falling tetris squares)
+//----------------------------------------------------------------------------------
+static void ResetBlock(FallingBlock *b, bool randomY)
+{
+    b->size = GetRandomValue(3, 6) * 10;                        // 30 - 60 px
+    b->x = (float)GetRandomValue(0, MENU_SCREEN_WIDTH - b->size);
+    b->y = randomY ? (float)GetRandomValue(0, MENU_SCREEN_HEIGHT)
+                   : (float)(-b->size);
+    b->speed = (float)GetRandomValue(40, 140);                  // pixels per second
+    b->color = PALETTE[GetRandomValue(0, 6)];
+}
+
+static void UpdateBackground(void)
+{
+    float dt = GetFrameTime();
+
+    for (int i = 0; i < BG_BLOCK_COUNT; i++)
+    {
+        bgBlocks[i].y += bgBlocks[i].speed * dt;
+        if (bgBlocks[i].y > MENU_SCREEN_HEIGHT) ResetBlock(&bgBlocks[i], false);
+    }
+}
+
+static void DrawBackground(void)
+{
+    for (int i = 0; i < BG_BLOCK_COUNT; i++)
+    {
+        Rectangle r = { bgBlocks[i].x, bgBlocks[i].y, (float)bgBlocks[i].size, (float)bgBlocks[i].size };
+        DrawRectangleRec(r, Fade(bgBlocks[i].color, 0.18f));
+        DrawRectangleLinesEx(r, 2, Fade(bgBlocks[i].color, 0.35f));
+    }
+}
+
+//----------------------------------------------------------------------------------
+// Helpers
+//----------------------------------------------------------------------------------
+static void DrawCenteredText(const char *text, int y, int fontSize, Color color)
+{
+    DrawText(text, MENU_SCREEN_WIDTH/2 - MeasureText(text, fontSize)/2, y, fontSize, color);
+}
+
+static void DrawTitle(int y)
+{
+    const char *title = "TETWIST";
+    const int fontSize = 130;
+    const int spacing = 10;
+
+    // Total width so the title can be centered letter by letter.
+    int totalWidth = 0;
+    for (int i = 0; title[i] != '\0'; i++)
+    {
+        char letter[2] = { title[i], '\0' };
+        totalWidth += MeasureText(letter, fontSize) + spacing;
+    }
+    totalWidth -= spacing;
+
+    int x = MENU_SCREEN_WIDTH/2 - totalWidth/2;
+
+    for (int i = 0; title[i] != '\0'; i++)
+    {
+        char letter[2] = { title[i], '\0' };
+        DrawText(letter, x + 4, y + 4, fontSize, Fade(BLACK, 0.6f));     // shadow
+        DrawText(letter, x, y, fontSize, PALETTE[i % 7]);
+        x += MeasureText(letter, fontSize) + spacing;
+    }
+}
+
+static Rectangle GetButtonRect(int index)
+{
+    int startY = 400;
+    Rectangle r = {
+        (float)(MENU_SCREEN_WIDTH/2 - MENU_BUTTON_WIDTH/2),
+        (float)(startY + index*(MENU_BUTTON_HEIGHT + MENU_BUTTON_GAP)),
+        (float)MENU_BUTTON_WIDTH,
+        (float)MENU_BUTTON_HEIGHT
+    };
+    return r;
+}
+
+static void ActivateButton(int index)
+{
+    switch (index)
+    {
+        case 0: menuStartGame = true;                   break;
+        case 1: currentMenuScreen = MENU_INSTRUCTIONS;  break;
+        case 2: LoadHighScores(); currentMenuScreen = MENU_HIGHSCORE; break;
+        case 3: currentMenuScreen = MENU_DEVELOPERS;    break;
+        case 4: menuExitGame = true;                    break;
+    }
+}
+
+// Draws a big panel with a title, used by the Instructions / High Score / Developers pages.
+static void DrawPanel(const char *title, Color titleColor)
+{
+    Rectangle panel = { 260, 150, 1400, 780 };
+
+    DrawRectangleRec(panel, Fade(PANEL_BG, 0.95f));
+    DrawRectangleLinesEx(panel, 4, (Color){ 90, 90, 160, 255 });
+
+    DrawCenteredText(title, 185, 64, titleColor);
+    DrawCenteredText("PRESS ESC / BACKSPACE / ENTER TO GO BACK", 880, 24, TEXT_SOFT);
+}
+
+//----------------------------------------------------------------------------------
+// Main menu
+//----------------------------------------------------------------------------------
+static void UpdateMainMenu(void)
+{
+    // Keyboard navigation
+    if (IsKeyPressed(KEY_DOWN)) selectedButton = (selectedButton + 1) % MENU_BUTTON_COUNT;
+    if (IsKeyPressed(KEY_UP))   selectedButton = (selectedButton + MENU_BUTTON_COUNT - 1) % MENU_BUTTON_COUNT;
+
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) ActivateButton(selectedButton);
+
+    // Number shortcuts (match the labels on the buttons)
+    if (IsKeyPressed(KEY_ONE))   { selectedButton = 0; ActivateButton(0); }
+    if (IsKeyPressed(KEY_TWO))   { selectedButton = 1; ActivateButton(1); }
+    if (IsKeyPressed(KEY_THREE)) { selectedButton = 2; ActivateButton(2); }
+    if (IsKeyPressed(KEY_FOUR))  { selectedButton = 3; ActivateButton(3); }
+    if (IsKeyPressed(KEY_FIVE))  { selectedButton = 4; ActivateButton(4); }
+
+    // Mouse support
+    Vector2 mouse = GetMousePosition();
+    for (int i = 0; i < MENU_BUTTON_COUNT; i++)
+    {
+        if (CheckCollisionPointRec(mouse, GetButtonRect(i)))
+        {
+            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) selectedButton = i;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { selectedButton = i; ActivateButton(i); }
+        }
+    }
+
+    // ESC does nothing on the main menu. Use the EXIT GAME option to quit.
+}
+
+static void DrawMainMenu(void)
+{
+    DrawTitle(90);
+    DrawCenteredText("- A Tetris game with buffs and debuffs -", 250, 34, TEXT_SOFT);
+
+    for (int i = 0; i < MENU_BUTTON_COUNT; i++)
+    {
+        Rectangle r = GetButtonRect(i);
+        bool selected = (i == selectedButton);
+
+        DrawRectangleRec(r, selected ? (Color){ 60, 60, 130, 255 } : BUTTON_BG);
+        DrawRectangleLinesEx(r, 4, selected ? PALETTE[3] : (Color){ 170, 170, 210, 255 });
+
+        int fontSize = 34;
+        int textX = (int)(r.x + r.width/2) - MeasureText(buttonLabels[i], fontSize)/2;
+        int textY = (int)(r.y + r.height/2) - fontSize/2;
+        DrawText(buttonLabels[i], textX, textY, fontSize, selected ? WHITE : (Color){ 220, 220, 240, 255 });
+    }
+
+    DrawCenteredText("UP / DOWN to move  -  ENTER to select  -  or press 1-5",
+                     MENU_SCREEN_HEIGHT - 110, 24, TEXT_SOFT);
+    DrawCenteredText("Developed by Twisters: Mallorca | Pamat | Dula",
+                     MENU_SCREEN_HEIGHT - 70, 26, PALETTE[4]);
+}
+
+//----------------------------------------------------------------------------------
+// Instructions page
+//----------------------------------------------------------------------------------
+// Draws text wrapped inside maxWidth. Returns the y position below the last line.
+static int DrawWrappedText(const char *text, int x, int y, int maxWidth, int fontSize, Color color)
+{
+    char line[320] = "";
+    char word[64];
+    char test[400];
+    const char *p = text;
+    int lineHeight = fontSize + 8;
+
+    while (*p)
+    {
+        int n = 0;
+
+        while (*p == ' ') p++;
+        while (*p && *p != ' ' && n < 63) word[n++] = *p++;
+        word[n] = '\0';
+        if (n == 0) break;
+
+        if (line[0]) snprintf(test, sizeof(test), "%s %s", line, word);
+        else snprintf(test, sizeof(test), "%s", word);
+
+        if (line[0] && MeasureText(test, fontSize) > maxWidth)
+        {
+            DrawText(line, x, y, fontSize, color);
+            y += lineHeight;
+            snprintf(line, sizeof(line), "%s", word);
+        }
+        else snprintf(line, sizeof(line), "%s", test);
+    }
+
+    if (line[0])
+    {
+        DrawText(line, x, y, fontSize, color);
+        y += lineHeight;
+    }
+
+    return y;
+}
+
+static void DrawInstructions(void)
+{
+    DrawPanel("INSTRUCTIONS", PALETTE[2]);
+
+    const int leftX = 320;      // left column
+    const int rightX = 1000;    // right column
+    const int colWidth = 600;
+
+    // ---------------- LEFT COLUMN: controls + how to play ----------------
+    DrawText("CONTROLS", leftX, 270, 34, PALETTE[4]);
+
+    const char *keys[6] = { "LEFT / RIGHT", "UP", "DOWN", "C", "P", "ESC" };
+    const char *acts[6] = { "Move the piece", "Rotate the piece", "Soft drop (hold)",
+                            "Hold / swap piece", "Pause / resume", "Back to menu" };
+
+    for (int i = 0; i < 6; i++)
+    {
+        int rowY = 325 + i*42;
+        DrawText(keys[i], leftX, rowY, 28, PALETTE[2]);
+        DrawText(acts[i], leftX + 260, rowY, 28, WHITE);
+    }
+
+    int y = 325 + 6*42 + 30;
+    DrawText("HOW TO PLAY", leftX, y, 34, PALETTE[4]);
+    y += 48;
+    DrawWrappedText("Fill a whole row to clear it. Cleared lines raise your level and "
+                    "make the pieces fall faster. The game ends when blocks reach the top.",
+                    leftX, y, colWidth, 24, WHITE);
+
+    // ---------------- RIGHT COLUMN: meters + scoring ----------------
+    y = 270;
+    DrawText("BUFF METER", rightX, y, 32, GREEN);
+    y += 45;
+    y = DrawWrappedText("Fills when you clear lines. At 100% you get a random buff: "
+                        "Line Blaster, Fill Upper or Slow-Mo.",
+                        rightX, y, colWidth, 24, WHITE);
+
+    y += 20;
+    DrawText("DREAD METER", rightX, y, 32, RED);
+    y += 45;
+    y = DrawWrappedText("Fills when the stack gets high or holes appear. At 100% you get "
+                        "a random debuff: Speed Spike, Control Flip or Fog of War.",
+                        rightX, y, colWidth, 24, WHITE);
+
+    y += 20;
+    DrawText("SCORING", rightX, y, 32, PALETTE[1]);
+    y += 45;
+    DrawWrappedText("+10 for every piece placed. Clearing 1 / 2 / 3 / 4 lines gives "
+                    "100 / 300 / 500 / 800 points, multiplied by your level.",
+                    rightX, y, colWidth, 24, WHITE);
+}
+
+//----------------------------------------------------------------------------------
+// High score page
+//----------------------------------------------------------------------------------
+static void DrawHighScores(void)
+{
+    DrawPanel("HIGH SCORES", PALETTE[1]);
+
+    bool anyScore = false;
+    for (int i = 0; i < MAX_HIGH_SCORES; i++)
+    {
+        if (highScores[i] > 0) anyScore = true;
+    }
+
+    if (!anyScore)
+    {
+        DrawCenteredText("NO HIGH SCORES YET", 480, 44, TEXT_SOFT);
+        DrawCenteredText("Play a game and set the first record!", 550, 28, TEXT_SOFT);
+        return;
+    }
+
+    for (int i = 0; i < MAX_HIGH_SCORES; i++)
+    {
+        int y = 300 + i * 100;
+        Rectangle row = { 520, (float)y, 880, 80 };
+
+        DrawRectangleRec(row, BUTTON_BG);
+        DrawRectangleLinesEx(row, 3, PALETTE[i % 7]);
+
+        DrawText(TextFormat("#%d", i + 1), 560, y + 20, 40, PALETTE[i % 7]);
+
+        const char *scoreText = TextFormat("%07d", highScores[i]);
+        DrawText(scoreText, 1360 - MeasureText(scoreText, 40), y + 20, 40, WHITE);
+    }
+}
+
+//----------------------------------------------------------------------------------
+// Developers page
+//----------------------------------------------------------------------------------
+static void DrawDevelopers(void)
+{
+    DrawPanel("DEVELOPERS", PALETTE[5]);
+
+    DrawCenteredText("TEAM TWISTERS", 270, 36, TEXT_SOFT);
+
+    const char *names[3] = { "Marco Mallorca", "Rey Benedict Dula", "Ryan Pamat" };
+    const char *roles[3] = { "Lead Architect & Technical Programmer",
+                             "Asset & UI/UX Developer",
+                             "Logic & Algorithm Developer" };
+    Color colors[3] = { PALETTE[6], PALETTE[3], PALETTE[5] };
+
+    for (int i = 0; i < 3; i++)
+    {
+        int y = 350 + i * 140;
+        Rectangle card = { 480, (float)y, 960, 115 };
+
+        DrawRectangleRec(card, BUTTON_BG);
+        DrawRectangleLinesEx(card, 3, colors[i]);
+
+        DrawCenteredText(names[i], y + 18, 40, colors[i]);
+        DrawCenteredText(roles[i], y + 70, 28, WHITE);
+    }
+
+    DrawCenteredText("CMSC 11 / MATH 153 - Fundamentals of Programming 1", 790, 24, TEXT_SOFT);
+    DrawCenteredText("University of the Philippines Tacloban", 825, 24, TEXT_SOFT);
+}
